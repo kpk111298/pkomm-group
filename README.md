@@ -25,7 +25,7 @@ More businesses open one at a time, each when there's a real problem to solve in
 | # | Problem | Business | Status |
 |---|---|---|---|
 | 001 | [Yesterday's sales changed overnight](problems/001-history-rewrites-itself) | Pkomm Motors | Fixed, tested and written up |
-| 002 | [The warehouse lived in the code repo](problems/002-database-in-git) | Pkomm Motors | Fixed and tested |
+| 002 | [The warehouse lived in the code repo](problems/002-database-in-git) | Pkomm Motors | Fixed, tested and written up |
 | 003 | [Late payments flip the revenue number](problems/003-late-arriving-updates) | Pkomm Cart | Fixed, tested and written up |
 
 Every write-up follows the same [template](problems/_template.md): the problem, the fix, why this way, what went wrong, proof, honest limits, and how it would run on AWS, Azure, Snowflake or Databricks.

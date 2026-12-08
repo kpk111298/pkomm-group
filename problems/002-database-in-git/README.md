@@ -49,4 +49,6 @@ See the write-up. Tests: `divisions/pkomm-motors/tests/test_landing_zone.py`, ru
 See [runbook.md](runbook.md).
 
 ## Write-up
-To do.
+[Every file loads once, and only when it's all there](https://pkomm.com/blog/every-file-loads-once/). Real numbers from the rebuild, the fingerprints that prove nothing moved, and the Send it twice and Cut a file short buttons.
+
+Live dashboard: [pkomm-group.streamlit.app](https://pkomm-group.streamlit.app)
