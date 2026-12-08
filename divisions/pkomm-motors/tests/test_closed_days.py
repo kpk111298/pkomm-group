@@ -20,6 +20,7 @@ DIVISION = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, DIVISION)
 
 from ingestion import ingest_bronze  # noqa: E402
+from landing.store import LocalStore  # noqa: E402
 from orchestration import nightly  # noqa: E402
 from sources.dms import dms  # noqa: E402
 
@@ -47,7 +48,7 @@ def closed_totals(db):
 def history(tmp_path_factory):
     root = tmp_path_factory.mktemp("history")
     db = str(root / "warehouse.duckdb")
-    out = nightly.build_history(db, str(root / "source"))
+    out = nightly.build_history(db, LocalStore(str(root / "landing")))
     return root, db, out
 
 
@@ -56,8 +57,8 @@ def copy(history, tmp_path):
     root, db, _ = history
     target = str(tmp_path / "warehouse.duckdb")
     shutil.copy(db, target)
-    shutil.copytree(root / "source", tmp_path / "source")
-    return target, str(tmp_path / "source")
+    shutil.copytree(root / "landing", tmp_path / "landing")
+    return target, LocalStore(str(tmp_path / "landing"))
 
 
 def test_history_builds_and_passes_every_test(history):
@@ -76,16 +77,17 @@ def test_the_dealer_system_gives_the_same_day_every_time(tmp_path):
     b = dms.export_for(date(2026, 11, 10))
     for name in a:
         assert a[name].equals(b[name]), name
-    # and it never writes a day twice
-    dms.write_day(str(tmp_path), date(2026, 11, 10), a)
+    # and it never delivers a day twice
+    store = LocalStore(str(tmp_path))
+    dms.deliver_day(store, date(2026, 11, 10), a)
     with pytest.raises(dms.ClosedDayError):
-        dms.write_day(str(tmp_path), date(2026, 11, 10), a)
+        dms.deliver_day(store, date(2026, 11, 10), a)
 
 
 def test_the_next_night_closes_yesterday_and_changes_no_closed_day(copy):
-    db, source = copy
+    db, store = copy
     before = closed_totals(db)
-    out = nightly.run_day(db, source, NEXT)
+    out = nightly.run_day(db, store, NEXT)
     assert out["passed"]
     assert out["closed"] == [LAST]
     after = closed_totals(db)
@@ -95,22 +97,34 @@ def test_the_next_night_closes_yesterday_and_changes_no_closed_day(copy):
 
 
 def test_rerunning_an_open_day_replaces_it_instead_of_doubling(copy):
-    db, source = copy
-    nightly.run_day(db, source, NEXT)
+    db, store = copy
+    nightly.run_day(db, store, NEXT)
     counts = query(db, "SELECT COUNT(*) FROM bronze.sales_transactions")[0][0]
-    out = nightly.run_day(db, source, NEXT)
+    # The dealer system sends a corrected file for the day, which is still open
+    export = dms.export_for(NEXT)
+    export["sales_transactions"] = export["sales_transactions"].iloc[:-1]
+    dms.deliver_day(store, NEXT, export, resend=True, sent_at=f"{NEXT}T23:59:00")
+    out = nightly.run_day(db, store, NEXT)
+    assert out["passed"]
+    assert out["loaded"]["sales_transactions"] == len(export["sales_transactions"])
+    assert query(db, "SELECT COUNT(*) FROM bronze.sales_transactions")[0][0] == counts - 1
+    # And the original again: replaced, never doubled
+    dms.deliver_day(store, NEXT, resend=True, sent_at=f"{NEXT}T23:59:30")
+    out = nightly.run_day(db, store, NEXT)
     assert out["passed"]
     assert query(db, "SELECT COUNT(*) FROM bronze.sales_transactions")[0][0] == counts
 
 
 def test_a_closed_day_cannot_be_loaded_again(copy):
-    db, source = copy
+    db, store = copy
     day = date(2026, 11, 10)
     before = query(db, "SELECT COUNT(*), SUM(sale_price) FROM bronze.sales_transactions WHERE _batch_date = ?", [day])
+    prefix = dms.day_prefix(day)
+    files = {t: (prefix + f"{t}.csv", store.get(prefix + f"{t}.csv")) for t in ingest_bronze.DAILY_TABLES}
     con = duckdb.connect(db)
     try:
         with pytest.raises(ingest_bronze.ClosedDayError):
-            ingest_bronze.load_day(con, day, os.path.join(source, f"day={day}"))
+            ingest_bronze.load_day(con, day, files)
     finally:
         con.close()
     after = query(db, "SELECT COUNT(*), SUM(sale_price) FROM bronze.sales_transactions WHERE _batch_date = ?", [day])
