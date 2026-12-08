@@ -1,5 +1,8 @@
 """
-Loads the dealer system's daily exports into the bronze layer.
+Adds the dealer system's files to the bronze layer.
+
+The auto loader (ingestion/autoload.py) decides which deliveries to load and
+checks them first. This module only writes rows.
 
 Rules:
 - Bronze only grows. Each day's rows are added with the day they belong to
@@ -11,19 +14,18 @@ Rules:
   test checks every build against them.
 
 Run it from divisions/pkomm-motors:
-    python -m ingestion.ingest_bronze            # loads every exported day not loaded yet
+    python -m ingestion.autoload                 # loads every new delivery in the landing zone
 """
 
 from __future__ import annotations
 
-import os
+import io
 from datetime import date, datetime
 
 import duckdb
 import pandas as pd
 
 DB_PATH = "pkomm_motors.duckdb"
-SOURCE_ROOT = os.path.join("data", "source")
 
 # Explicit types, so an empty day (a Sunday, the opening lot) never decides a column's type.
 DDL = {
@@ -72,14 +74,21 @@ def setup(con) -> None:
 create_bronze_schema = setup
 
 
-def load_reference(con, folder: str) -> int:
-    """Branches and staff. Reference data, so it is replaced as a whole."""
+def read_csv(data: bytes, as_text: bool = True) -> pd.DataFrame:
+    if as_text:
+        return pd.read_csv(io.BytesIO(data), dtype=str, keep_default_na=False, na_values=[""])
+    return pd.read_csv(io.BytesIO(data))
+
+
+def load_reference(con, files: dict) -> int:
+    """Branches and staff. Reference data, so it is replaced as a whole.
+    `files` maps a table name to (source key, csv bytes)."""
     total = 0
     for table in ("locations", "employees"):
-        path = os.path.join(folder, f"{table}.csv")
-        df = pd.read_csv(path)
+        key, data = files[table]
+        df = read_csv(data, as_text=False)
         df["_ingested_at"] = datetime.now()
-        df["_source_file"] = os.path.relpath(path, os.path.dirname(folder))
+        df["_source_file"] = key
         con.execute(f"CREATE OR REPLACE TABLE bronze.{table} AS SELECT * FROM df")
         total += len(df)
     return total
@@ -95,8 +104,9 @@ def loaded_days(con) -> list:
         "SELECT DISTINCT batch_date FROM control.loads ORDER BY 1").fetchall()]
 
 
-def load_day(con, day: date, folder: str) -> dict:
-    """Adds one day's export to bronze. Refuses a closed day."""
+def load_day(con, day: date, files: dict) -> dict:
+    """Adds one business day to bronze. Refuses a closed day.
+    `files` maps a table name to (source key, csv bytes)."""
     if is_closed(con, day):
         raise ClosedDayError(f"{day:%B} {day.day}, {day.year} is closed, so its numbers can no longer change.")
 
@@ -105,18 +115,17 @@ def load_day(con, day: date, folder: str) -> dict:
     try:
         con.execute("DELETE FROM control.loads WHERE batch_date = ?", [day])
         for table in DAILY_TABLES:
-            path = os.path.join(folder, f"{table}.csv")
-            source = os.path.join(os.path.basename(folder), f"{table}.csv")
-            df = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
+            key, data = files[table]
+            df = read_csv(data)
             df["_batch_date"] = day
             df["_ingested_at"] = datetime.now()
-            df["_source_file"] = source
+            df["_source_file"] = key
             # Loading an open day again replaces it instead of adding a second copy
             con.execute(f"DELETE FROM bronze.{table} WHERE _batch_date = ?", [day])
             if len(df):
                 con.execute(f"INSERT INTO bronze.{table} BY NAME SELECT * FROM df")
             con.execute("INSERT INTO control.loads VALUES (?, ?, ?, ?, ?)",
-                        [day, table, len(df), datetime.now(), source])
+                        [day, table, len(df), datetime.now(), key])
             counts[table] = len(df)
         con.execute("COMMIT")
     except Exception:
@@ -151,27 +160,5 @@ def close_days_before(con, day: date) -> list:
     return open_days
 
 
-def pending_days(con, root: str = SOURCE_ROOT) -> list:
-    """Exported days that are not in bronze yet, oldest first."""
-    done = set(loaded_days(con))
-    days = []
-    for name in sorted(os.listdir(root)):
-        if name.startswith("day="):
-            d = date.fromisoformat(name[4:])
-            if d not in done:
-                days.append((d, os.path.join(root, name)))
-    return days
-
-
-def main():
-    con = get_connection()
-    setup(con)
-    load_reference(con, os.path.join(SOURCE_ROOT, "reference"))
-    for d, folder in pending_days(con):
-        counts = load_day(con, d, folder)
-        print(f"Loaded {d}: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
-    con.close()
-
-
 if __name__ == "__main__":
-    main()
+    print(__doc__)
