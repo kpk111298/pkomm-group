@@ -47,6 +47,9 @@ def main():
         m = re.search(r"(\d+) deliveries, (\d+) files and ([\d,]+) rows", text)
         results.append(check("Warehouse rebuilt from the landing zone", bool(m) and m.group(1) == "92",
                              m.group(0) if m else text[:120]))
+        took = re.search(r"loaded in ([\d.]+)s\. The whole rebuild, with every dbt test, took ([\d.]+)s", text)
+        if took:
+            print(f"INFO  On this server: loaded in {took.group(1)}s, full rebuild {took.group(2)}s")
 
         app.get_by_role("button", name="Cut a file short").click()
         app.get_by_text("What the loader recorded").wait_for(timeout=180_000)
