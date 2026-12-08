@@ -1,0 +1,35 @@
+name: Smoke test Pkomm Motors
+
+# Streamlit Cloud redeploys when main changes. Give it a few minutes, then check
+# the live app the way a visitor would.
+on:
+  push:
+    branches: [main]
+    paths: ["divisions/pkomm-motors/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install a headless browser
+        run: |
+          pip install playwright==1.48.0
+          python -m playwright install --with-deps chromium
+
+      - name: Wait for the redeploy
+        if: github.event_name == 'push'
+        run: sleep 240
+
+      - name: Check the live dashboard
+        run: python scripts/smoke_test_motors.py
