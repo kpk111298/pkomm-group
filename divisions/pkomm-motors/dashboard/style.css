@@ -111,6 +111,7 @@ h1, h2, h3, .serif {
 /* Health and tests */
 .pk-table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .pk-table th { text-align: left; font-weight: 500; color: var(--ink-2); font-size: 12.5px; padding: 0 12px 8px 0; border-bottom: 1px solid var(--navy); }
+.pk-table code, .pk-quiet code { font-size: 12.5px; background: var(--rule); padding: 1px 5px; border-radius: 3px; word-break: break-all; }
 .pk-table td { padding: 11px 12px 11px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
 .pk-table td.num { font-variant-numeric: tabular-nums; }
 .pk-ok { color: var(--good); }
