@@ -33,7 +33,6 @@ if not hasattr(pipeline, "GOLD"):
 def is_published(run):
     """Runs made before the quality gate existed have no flag; treat them as not published."""
     return bool(getattr(run, "published", False))
-SAMPLE_DB = os.path.join(HERE, "..", "pkomm_motors.duckdb")
 BRAND = os.path.join(HERE, "..", "..", "..", "brand", "pkomm-motors")
 REPO = "https://github.com/kpk111298/pkomm-group/blob/main/divisions/pkomm-motors"
 REPO_TREE = "https://github.com/kpk111298/pkomm-group/tree/main"
@@ -80,6 +79,32 @@ DEFINITIONS = {
     "commission": "Revenue times the salesperson's commission rate.",
     "best": "The single highest sale price in the period.",
 }
+
+
+# ------------------------------------------------------------
+# The warehouse: rebuilt from the landing zone when the app starts
+# ------------------------------------------------------------
+
+# A bucket is a setting. On Streamlit Cloud it comes from the app's secrets.
+try:
+    for key in ("PKOMM_LANDING_BUCKET", "PKOMM_LANDING_ENDPOINT", "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY", "AWS_DEFAULT_REGION"):
+        if key in st.secrets:
+            os.environ[key] = str(st.secrets[key])
+except Exception:
+    pass  # no secrets file, so a local landing zone
+
+
+@st.cache_resource(show_spinner="Rebuilding the warehouse from the dealer system's files. "
+                                "This happens once when the app starts.")
+def warehouse():
+    return pipeline.build_warehouse()
+
+
+WAREHOUSE = warehouse()
+SAMPLE_DB = WAREHOUSE["path"]
+pipeline.SAMPLE_DB = SAMPLE_DB
+NOT_DATA_RUNS = ("rewrite", "twice", "short")   # runs that test the loader, not the data
 
 
 # ------------------------------------------------------------
@@ -277,7 +302,7 @@ def show_bar(user):
         mins = int((time.time() - run.finished_at) // 60)
         ago = "just now" if mins < 1 else f"{mins} min ago"
         fresh = f'<span class="pk-fresh run"><i></i>Your run added {run.day:%b} {run.day.day}, {ago}</span>'
-    elif run and getattr(run, "mode", "") != "rewrite":
+    elif run and getattr(run, "mode", "") not in NOT_DATA_RUNS:
         fresh = '<span class="pk-fresh held"><i></i>Your run was held back, showing the last good data</span>'
     else:
         last = data_through()
@@ -510,7 +535,7 @@ def business_view(user):
         st.markdown(f'<div class="pk-callout">You\'re looking at your own run: {run.day:%A, %B} {run.day.day} '
                     f'added on top of the closed history. Every earlier day is exactly as it was. Your run '
                     f'disappears when you sign out.</div>', unsafe_allow_html=True)
-    elif run and getattr(run, "mode", "") == "rewrite":
+    elif run and getattr(run, "mode", "") in NOT_DATA_RUNS:
         pass
     elif run:
         st.markdown('<div class="pk-callout bad">Your last run failed its tests, so its business tables '
@@ -530,18 +555,24 @@ def business_view(user):
 # ------------------------------------------------------------
 
 STEP_CODE = {
-    "Export the day": f"{REPO}/sources/dms/dms.py",
+    "Deliver the day": f"{REPO}/sources/dms/dms.py",
     "Plant problems": f"{REPO}/dashboard/pipeline.py",
-    "Load raw layer": f"{REPO}/ingestion/ingest_bronze.py",
+    "Load raw layer": f"{REPO}/ingestion/autoload.py",
+    "Load raw layer again": f"{REPO}/ingestion/autoload.py",
+    "Retry sends it again": f"{REPO}/sources/dms/dms.py",
+    "Transfer cut short": f"{REPO}/dashboard/pipeline.py",
+    "Check the warehouse": f"{REPO}/ingestion/autoload.py",
     "Clean and model with dbt": f"{REPO}/dbt_project/pkomm_motors/models/staging",
     "Run data tests": f"{REPO}/dbt_project/pkomm_motors/models/staging/schema.yml",
     "Build business tables": f"{REPO}/dbt_project/pkomm_motors/models/marts",
     "Dealer system resends a closed day": f"{REPO}/dashboard/pipeline.py",
     "Check the closed day": f"{REPO}/dbt_project/pkomm_motors/tests/generic/closed_days_unchanged.sql",
 }
-PLAN = ["Export the day", "Load raw layer", "Clean and model with dbt",
+PLAN = ["Deliver the day", "Load raw layer", "Clean and model with dbt",
         "Run data tests", "Build business tables"]
 PLAN_REWRITE = ["Dealer system resends a closed day", "Load raw layer", "Check the closed day"]
+PLAN_TWICE = ["Deliver the day", "Load raw layer", "Retry sends it again", "Load raw layer again"]
+PLAN_SHORT = ["Deliver the day", "Transfer cut short", "Load raw layer", "Check the warehouse"]
 
 
 def steps_html(done, planned):
@@ -551,6 +582,8 @@ def steps_html(done, planned):
     for i, s in enumerate(done, start=1):
         cls, state = ("done", "Done") if s.ok else ("fail", "Failed")
         state = getattr(s, "state", "") or state
+        if state in ("Broken",):
+            cls = "fail"
         link = STEP_CODE.get(s.name)
         code = f' &middot; <a href="{link}" target="_blank">code</a>' if link else ""
         rows.append(f'<div class="pk-step {cls}"><div class="n">{i}</div>'
@@ -618,14 +651,28 @@ def health_html(run):
             f'<th>Left after cleaning</th><th>What happened</th></tr>{"".join(rows)}</table>')
 
 
+def landing_html(info, log):
+    where = (f"the bucket <code>{html.escape(info['uri'])}</code>" if info["bucket"]
+             else "a local landing zone on this server (no bucket connected)")
+    status = {"loaded": "pk-ok", "skipped": "pk-warn", "quarantined": "pk-bad", "refused": "pk-bad"}
+    rows = "".join(
+        f'<tr><td><code>{html.escape(r.delivery)}</code></td><td class="{status.get(r.status, "")}">'
+        f'{r.status.capitalize()}</td><td class="num">{int(r.files)}</td><td class="num">{int(r.rows):,}</td></tr>'
+        for r in log.itertuples())
+    return (f'<p class="pk-quiet">The warehouse isn\'t stored anywhere. When this app started, it was rebuilt '
+            f'from {where}: {info["deliveries"]} deliveries, {info["files"]} files and {info["rows"]:,} rows, '
+            f'checked against their control files and loaded in {info["load_seconds"]:.1f}s. The whole rebuild, '
+            f'with every dbt test, took {info["seconds"]:.1f}s.</p>'
+            f'<table class="pk-table"><tr><th>Latest deliveries</th><th>Result</th><th>Files</th><th>Rows</th></tr>'
+            f'{rows}</table>')
+
+
 def how_it_runs():
     head("How it runs",
-         "The dealership's books run from August 15 to November 13, 2026, and every day before the last one "
-         "is closed. Press run and this server does what the nightly job does: the dealer system exports "
-         "the next day, it lands in the raw layer, dbt cleans, models and tests it, and if every test passes "
-         "the day before closes for good. Break it slips bad records into that new day. Rewrite the past "
-         "replays the ticket behind problem 001: the dealer system tries to resend a closed day with different "
-         "numbers.")
+         "Every night the dealer system delivers the day's files to a landing zone, with a control file that "
+         "lists each file's rows and checksum. The auto loader checks the delivery and loads each file once, "
+         "dbt cleans, models and tests it, and if every test passes the day before closes for good. The books "
+         "run from August 15 to November 13, 2026.")
 
     a, b, c, d = st.columns([1.15, 1.1, 1.1, 1.65])
     go_run = a.button("Run the next day", type="primary", use_container_width=True)
@@ -635,12 +682,20 @@ def how_it_runs():
         replay = st.number_input("Seed", min_value=1, max_value=99999, value=None, step=1,
                                  help="Picks which records Break it damages. The same seed always breaks "
                                       "the same records. Leave empty for a new one.")
+    st.markdown('<p class="pk-quiet" style="margin:6px 0 4px">When the delivery itself goes wrong:</p>',
+                unsafe_allow_html=True)
+    e, f, _ = st.columns([1.15, 1.1, 2.75])
+    go_twice = e.button("Send it twice", use_container_width=True)
+    go_short = f.button("Cut a file short", use_container_width=True)
+    delivery = "twice" if go_twice else ("short" if go_short else None)
 
     box = st.empty()
 
-    if go_run or go_break or go_rewrite:
+    if go_run or go_break or go_rewrite or delivery:
         if go_rewrite:
             planned = PLAN_REWRITE
+        elif delivery:
+            planned = PLAN_TWICE if delivery == "twice" else PLAN_SHORT
         else:
             planned = PLAN[:1] + (["Plant problems"] if go_break else []) + PLAN[1:]
         live = []
@@ -653,7 +708,7 @@ def how_it_runs():
         previous = st.session_state.get("run")
         try:
             result = pipeline.run(seed=int(replay) if replay else None, break_it=go_break,
-                                  rewrite=go_rewrite, on_step=on_step)
+                                  rewrite=go_rewrite, delivery=delivery, on_step=on_step)
         except pipeline.PipelineBusy:
             st.info("Someone else is running the pipeline right now. Give it a few seconds and try again.")
             return
@@ -670,6 +725,8 @@ def how_it_runs():
         sub("The books")
         st.markdown(ledger_html(closed_days(pipeline.SAMPLE_DB), loaded_days(pipeline.SAMPLE_DB)),
                     unsafe_allow_html=True)
+        sub("The landing zone")
+        st.markdown(landing_html(WAREHOUSE, pipeline.delivery_log(SAMPLE_DB)), unsafe_allow_html=True)
         return
 
     box.markdown(steps_html(run.steps, [s.name for s in run.steps]), unsafe_allow_html=True)
@@ -690,6 +747,30 @@ def how_it_runs():
             '</table>', unsafe_allow_html=True)
         sub("The books")
         st.markdown(ledger_html(closed_days(run.db_path), loaded_days(run.db_path), mark=rw["day"]),
+                    unsafe_allow_html=True)
+        return
+
+    if getattr(run, "mode", "") in ("twice", "short"):
+        dv = run.delivery
+        tone = "" if dv.get("ok") else " bad"
+        if dv["kind"] == "twice":
+            text = (f'The dealer system sent {dv["day"]:%A, %B} {dv["day"].day} twice. The first delivery loaded '
+                    f'{dv["added"]:,} rows. The second had the same files with the same checksums, so the loader '
+                    f'skipped it: {dv["before"]:,} raw rows before, {dv["after"]:,} after. Snowpipe does the same '
+                    f'with its load history.')
+        else:
+            text = (f'The transfer of {dv["day"]:%A, %B} {dv["day"].day} stopped halfway, but the control file '
+                    f'still arrived. The loader checked every file against it, found the broken one, and moved '
+                    f'the whole delivery to quarantine. Nothing from that night loaded: {dv["before"]:,} raw rows '
+                    f'before, {dv["after"]:,} after. A complete resend would load normally.')
+        st.markdown(f'<div class="pk-callout{tone}">{text}</div>', unsafe_allow_html=True)
+        sub("What the loader recorded")
+        status = {"loaded": "pk-ok", "skipped": "pk-warn", "quarantined": "pk-bad", "refused": "pk-bad"}
+        rows = "".join(f'<tr><td><code>{html.escape(o.prefix)}</code></td>'
+                       f'<td class="{status.get(o.status, "")}">{o.status.capitalize()}</td>'
+                       f'<td>{html.escape(o.reason or "Checksums and row counts match")}</td></tr>'
+                       for o in run.loads)
+        st.markdown(f'<table class="pk-table"><tr><th>Delivery</th><th>Result</th><th>Why</th></tr>{rows}</table>',
                     unsafe_allow_html=True)
         return
 
@@ -742,9 +823,10 @@ PROBLEMS = [
      "The old generator rebuilt the last 90 days on every run, so closed days kept changing. "
      "Now the dealer system exports one day at a time and closed days are locked.",
      "Fixed", "problems/001-history-rewrites-itself"),
-    ("002", "The repo that grows every day",
-     "A daily job saved the whole database into git, 208 commits and counting.",
-     "Open", "problems/002-database-in-git"),
+    ("002", "The warehouse lived in the code repo",
+     "The database was committed to git and the dealer files lived on one machine. Now files land in a "
+     "bucket with a control file, load exactly once, and the warehouse is rebuilt from them.",
+     "Fixed", "problems/002-database-in-git"),
 ]
 
 

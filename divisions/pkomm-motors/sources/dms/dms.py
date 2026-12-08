@@ -15,13 +15,18 @@ The old generator rebuilt the last 90 days with new random numbers on every
 run, which is why yesterday's sales kept changing (problem 001).
 
 Run it from divisions/pkomm-motors:
-    python -m sources.dms.dms                       # writes the standard history
-    python -m sources.dms.dms 2026-11-14            # writes one more day
+    python -m sources.dms.dms                       # delivers the standard history
+    python -m sources.dms.dms 2026-11-14            # delivers one more day
+
+Files go to the landing zone (see landing/store.py): an S3 bucket when
+PKOMM_LANDING_BUCKET is set, otherwise data/landing/.
 """
 
 from __future__ import annotations
 
 import calendar
+import hashlib
+import json
 import math
 import os
 import random
@@ -36,7 +41,7 @@ from faker import Faker
 HISTORY_START = date(2026, 8, 16)
 HISTORY_END = date(2026, 11, 13)
 
-SOURCE_ROOT = os.path.join("data", "source")
+LANDING_ROOT = os.path.join("data", "landing")  # used when no bucket is set
 REFERENCE_SEED = 7
 
 LOCATIONS = [
@@ -81,7 +86,7 @@ VEHICLE_COLUMNS = ["vehicle_id", "make", "model", "year", "list_price", "status"
 
 
 class ClosedDayError(Exception):
-    """Raised when something tries to write a day that was already exported."""
+    """Raised when something tries to deliver a day that was already delivered."""
 
 
 # ------------------------------------------------------------
@@ -319,45 +324,95 @@ def export_for(day: date) -> dict:
     raise ValueError(f"{day} is before the opening lot")
 
 
-def write_day(root: str, day: date, export: dict) -> str:
-    """Writes a day's files. A day that was already exported is never written again."""
-    folder = os.path.join(root, f"day={day.isoformat()}")
-    if os.path.exists(folder):
-        raise ClosedDayError(f"{day} was already exported. The dealer system never rewrites a day.")
-    os.makedirs(folder)
-    for name, df in export.items():
-        df.to_csv(os.path.join(folder, f"{name}.csv"), index=False)
-    return folder
+# ------------------------------------------------------------
+# Delivering files to the landing zone
+# ------------------------------------------------------------
+#
+# Every night the dealer system sends one delivery per business day:
+#
+#     dms/business_date=2026-11-10/sales_transactions.csv
+#     dms/business_date=2026-11-10/service_jobs.csv
+#     dms/business_date=2026-11-10/vehicles.csv
+#     dms/business_date=2026-11-10/_control.json      <- written last
+#
+# The control file lists every file with its row count, size and SHA-256.
+# It's written after the data files, so if it isn't there, the delivery
+# isn't finished. Branches and staff go to dms/reference/ the same way.
+
+CONTROL = "_control.json"
+ROOT_PREFIX = "dms/"
+REFERENCE_PREFIX = "dms/reference/"
 
 
-def write_reference(root: str) -> str:
-    folder = os.path.join(root, "reference")
-    os.makedirs(folder, exist_ok=True)
-    locations().to_csv(os.path.join(folder, "locations.csv"), index=False)
-    employees().to_csv(os.path.join(folder, "employees.csv"), index=False)
-    return folder
+def day_prefix(day: date) -> str:
+    return f"{ROOT_PREFIX}business_date={day.isoformat()}/"
 
 
-def write_history(root: str = SOURCE_ROOT, through: date = HISTORY_END) -> list:
-    """Writes every day up to `through` that has not been written yet."""
-    write_reference(root)
-    written = []
+def to_csv_bytes(df: pd.DataFrame) -> bytes:
+    return df.to_csv(index=False, lineterminator="\n").encode("utf-8")
+
+
+def control_file(files: dict, business_date: str | None, sent_at: str) -> bytes:
+    entries = []
+    for name, data in files.items():
+        rows = max(data.count(b"\n") - 1, 0)  # minus the header
+        entries.append({"name": name, "rows": rows, "bytes": len(data),
+                        "sha256": hashlib.sha256(data).hexdigest()})
+    body = {"system": "pkomm-dms", "business_date": business_date, "sent_at": sent_at, "files": entries}
+    return json.dumps(body, indent=2).encode("utf-8")
+
+
+def deliver(store, prefix: str, frames: dict, business_date: str | None, sent_at: str,
+            resend: bool = False) -> dict:
+    """Puts the data files, then the control file. Returns what was sent."""
+    if store.exists(prefix + CONTROL) and not resend:
+        raise ClosedDayError(f"{prefix} was already delivered. The dealer system never rewrites a day.")
+    files = {f"{name}.csv": to_csv_bytes(df) for name, df in frames.items()}
+    for name, data in files.items():
+        store.put(prefix + name, data)
+    store.put(prefix + CONTROL, control_file(files, business_date, sent_at))
+    return {"prefix": prefix, "files": {n: max(d.count(b"\n") - 1, 0) for n, d in files.items()}}
+
+
+def deliver_day(store, day: date, export: dict | None = None, resend: bool = False,
+                sent_at: str | None = None) -> dict:
+    export = export if export is not None else export_for(day)
+    return deliver(store, day_prefix(day), export, day.isoformat(),
+                   sent_at or f"{day.isoformat()}T23:30:00", resend)
+
+
+def deliver_reference(store) -> dict | None:
+    if store.exists(REFERENCE_PREFIX + CONTROL):
+        return None
+    return deliver(store, REFERENCE_PREFIX, {"locations": locations(), "employees": employees()},
+                   None, f"{(HISTORY_START - timedelta(days=1)).isoformat()}T18:00:00")
+
+
+def deliver_history(store, through: date = HISTORY_END) -> list:
+    """Sends every day up to `through` that hasn't been delivered yet."""
+    sent = []
+    if deliver_reference(store):
+        sent.append(REFERENCE_PREFIX)
     for d, export in replay(through):
-        if not os.path.exists(os.path.join(root, f"day={d.isoformat()}")):
-            written.append(write_day(root, d, export))
-    return written
+        if not store.exists(day_prefix(d) + CONTROL):
+            sent.append(deliver_day(store, d, export)["prefix"])
+    return sent
 
 
 def main(argv=None):
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    from landing.store import from_env
+
+    store = from_env(LANDING_ROOT)
     argv = argv if argv is not None else sys.argv[1:]
     if argv:
         day = date.fromisoformat(argv[0])
-        write_reference(SOURCE_ROOT)
-        folder = write_day(SOURCE_ROOT, day, export_for(day))
-        print(f"Exported {day} to {folder}")
+        deliver_reference(store)
+        out = deliver_day(store, day)
+        print(f"Delivered {day} to {store.uri}/{out['prefix']}")
     else:
-        written = write_history()
-        print(f"Exported {len(written)} new day(s) to {SOURCE_ROOT}")
+        sent = deliver_history(store)
+        print(f"Delivered {len(sent)} new deliveries to {store.uri}")
 
 
 if __name__ == "__main__":

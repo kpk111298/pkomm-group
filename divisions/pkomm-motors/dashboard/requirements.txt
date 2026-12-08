@@ -1,5 +1,5 @@
 # Dashboard and the live pipeline run. Deploy on Python 3.12.
-# duckdb is pinned to the version that wrote pkomm_motors.duckdb.
+# The warehouse is rebuilt from the landing zone on start. boto3 talks to the bucket.
 duckdb==1.5.6
 pandas==2.3.3
 numpy==2.5.4
@@ -8,3 +8,4 @@ dbt-core==1.10.23
 dbt-duckdb==1.10.1
 streamlit==1.67.0
 plotly==6.9.0
+boto3==1.44.20
